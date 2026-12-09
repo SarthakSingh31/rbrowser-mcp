@@ -5,6 +5,8 @@ use rmcp::ServiceExt;
 
 mod browser;
 mod error;
+mod lighthouse;
+mod profile;
 mod reaper;
 mod server;
 mod snapshot;
@@ -25,6 +27,12 @@ struct Args {
     /// Path to the Chrome/Chromium executable (auto-detected by default)
     #[arg(long)]
     chrome_path: Option<PathBuf>,
+    /// Directory where Lighthouse reports and profiles are saved
+    #[arg(long, default_value = "rbrowser-reports")]
+    output_dir: PathBuf,
+    /// Path to the Lighthouse CLI (default: `lighthouse` on PATH, else `npx lighthouse`)
+    #[arg(long)]
+    lighthouse_path: Option<PathBuf>,
 }
 
 async fn shutdown_signal() {
@@ -66,6 +74,8 @@ async fn main() -> anyhow::Result<()> {
         },
         max_pages: args.max_pages,
         chrome_path: args.chrome_path,
+        output_dir: args.output_dir,
+        lighthouse_path: args.lighthouse_path,
     });
 
     let service = mcp.clone().serve(rmcp::transport::stdio()).await?;

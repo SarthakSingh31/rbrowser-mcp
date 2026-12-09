@@ -196,3 +196,97 @@ fn show_and_hide_move_page_between_browsers() {
     assert_eq!(s.browsers(), vec![true], "only a headless browser");
     assert!(s.ok("list_pages", json!({})).contains("[headless]"));
 }
+
+#[test]
+#[ignore = "needs Chrome"]
+fn profile_records_cpu_and_trace() {
+    let out = tempfile::tempdir().unwrap();
+    let mut s = Server::start(&["--output-dir", out.path().to_str().unwrap()]);
+    s.ok(
+        "open_page",
+        json!({"url": "data:text/html,<title>Prof</title><script>function burn(){let x=0;for(let i=0;i<3e7;i++)x+=Math.sqrt(i);return x}burn()</script>"}),
+    );
+
+    let (text, is_error) = s.call("stop_profile", json!({"page_id": "p1"}));
+    assert!(is_error && text.contains("start_profile"), "{text}");
+
+    let started = s.ok(
+        "start_profile",
+        json!({"page_id": "p1", "kind": "both", "reload": true}),
+    );
+    assert!(started.contains("reloaded"), "{started}");
+    let (text, is_error) = s.call("start_profile", json!({"page_id": "p1", "kind": "cpu"}));
+    assert!(is_error && text.contains("already recording"), "{text}");
+    let (text, is_error) = s.call("show_page", json!({"page_id": "p1"}));
+    assert!(is_error && text.contains("stop_profile"), "{text}");
+
+    let (text, is_error) = s.call("lighthouse", json!({"page_id": "p1"}));
+    assert!(is_error && text.contains("recording a trace"), "{text}");
+
+    let summary = s.ok("stop_profile", json!({"page_id": "p1"}));
+    assert!(summary.contains("burn"), "{summary}");
+    assert!(summary.contains("Scripting"), "{summary}");
+    assert!(!summary.contains("all renderers"), "{summary}");
+
+    let files: Vec<String> = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    for suffix in [".cpuprofile", ".trace.json"] {
+        let file = files.iter().find(|f| f.ends_with(suffix)).expect(suffix);
+        assert!(summary.contains(file.as_str()), "{summary}");
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(out.path().join(file)).unwrap()).unwrap();
+        assert!(parsed.is_object());
+    }
+
+    // The page is usable and can record again afterwards.
+    s.ok("start_profile", json!({"page_id": "p1", "kind": "cpu"}));
+    s.ok(
+        "evaluate",
+        json!({"page_id": "p1", "script": "document.title"}),
+    );
+    assert!(
+        s.ok("stop_profile", json!({"page_id": "p1"}))
+            .contains("JS CPU profile")
+    );
+}
+
+#[test]
+#[ignore = "needs Chrome and the Lighthouse CLI (or npx and network access)"]
+fn lighthouse_audits_a_url_without_an_open_page() {
+    let out = tempfile::tempdir().unwrap();
+    let mut s = Server::start(&["--output-dir", out.path().to_str().unwrap()]);
+
+    let (text, is_error) = s.call("lighthouse", json!({}));
+    assert!(is_error && text.contains("exactly one"), "{text}");
+
+    let (text, is_error) = s.call("lighthouse", json!({"url": "http://127.0.0.1:9/"}));
+    assert!(
+        is_error && text.contains("could not audit the page"),
+        "{text}"
+    );
+
+    let report = s.ok(
+        "lighthouse",
+        json!({"url": "https://example.com", "form_factor": "desktop"}),
+    );
+    assert!(report.contains("- Performance: "), "{report}");
+    assert!(report.contains("Largest Contentful Paint"), "{report}");
+    assert!(report.contains("(desktop)"), "{report}");
+    let files: Vec<String> = std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        files.iter().any(|f| f.ends_with(".report.html")),
+        "{files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f.ends_with(".report.json")),
+        "{files:?}"
+    );
+
+    sleep(Duration::from_millis(1000));
+    assert!(s.browsers().is_empty(), "browser released after the run");
+}

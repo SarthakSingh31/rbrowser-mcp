@@ -115,6 +115,14 @@ impl BrowserInstance {
         Ok(page)
     }
 
+    /// The remote debugging port, for external tools (Lighthouse) to attach to this browser.
+    pub fn debug_port(&self) -> Result<u16, Error> {
+        let address = self.browser.websocket_address();
+        url::Url::parse(address)?
+            .port()
+            .ok_or_else(|| Error::FailedToBuildConfig(format!("No port in {address}")))
+    }
+
     /// Stream of target ids destroyed in this browser, e.g. a window closed by the user.
     pub async fn destroyed_targets(&self) -> Result<impl Stream<Item = String> + use<>, Error> {
         Ok(self
