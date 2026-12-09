@@ -220,6 +220,9 @@ fn profile_records_cpu_and_trace() {
     let (text, is_error) = s.call("show_page", json!({"page_id": "p1"}));
     assert!(is_error && text.contains("stop_profile"), "{text}");
 
+    let (text, is_error) = s.call("lighthouse", json!({"page_id": "p1"}));
+    assert!(is_error && text.contains("recording a trace"), "{text}");
+
     let summary = s.ok("stop_profile", json!({"page_id": "p1"}));
     assert!(summary.contains("burn"), "{summary}");
     assert!(summary.contains("Scripting"), "{summary}");
@@ -257,6 +260,12 @@ fn lighthouse_audits_a_url_without_an_open_page() {
 
     let (text, is_error) = s.call("lighthouse", json!({}));
     assert!(is_error && text.contains("exactly one"), "{text}");
+
+    let (text, is_error) = s.call("lighthouse", json!({"url": "http://127.0.0.1:9/"}));
+    assert!(
+        is_error && text.contains("could not audit the page"),
+        "{text}"
+    );
 
     let report = s.ok(
         "lighthouse",

@@ -40,14 +40,15 @@ const TRACE_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const LONG_TASK_MICROS: f64 = 50_000.0;
 const TOP_ROWS: usize = 15;
 
-/// What the DevTools Performance panel records.
+/// What the DevTools Performance panel records, minus its JS sampling profiler
+/// (`disabled-by-default-v8.cpu_profiler`): that costs tens of milliseconds of main-thread time,
+/// which skews a benchmark, and the `cpu` kind records the same data.
 const TRACE_CATEGORIES: &[&str] = &[
     "-*",
     "devtools.timeline",
     "disabled-by-default-devtools.timeline",
     "disabled-by-default-devtools.timeline.frame",
     "disabled-by-default-devtools.screenshot",
-    "disabled-by-default-v8.cpu_profiler",
     "v8.execute",
     "v8",
     "loading",
@@ -84,6 +85,12 @@ impl Kind {
 pub struct Recording {
     kind: Kind,
     started: Instant,
+}
+
+impl Recording {
+    pub fn includes_trace(&self) -> bool {
+        self.kind.trace()
+    }
 }
 
 pub async fn start(page: &Page, kind: Kind) -> Result<Recording, Error> {
@@ -253,6 +260,20 @@ async fn stop_trace(page: &Page, path: &Path) -> Result<String, Error> {
     ))
 }
 
+/// Bundler and CDN urls can run to kilobytes; keep enough to identify the script.
+fn short_url(url: &str) -> String {
+    const MAX: usize = 80;
+    let mut short = match url.split_once('?') {
+        Some((path, _)) => format!("{path}?…"),
+        None => url.to_owned(),
+    };
+    if short.chars().count() > MAX {
+        let tail: String = short.chars().rev().take(MAX - 1).collect();
+        short = format!("…{}", tail.chars().rev().collect::<String>());
+    }
+    short
+}
+
 fn ms(micros: f64) -> String {
     format!("{:.1} ms", micros / 1000.0)
 }
@@ -288,7 +309,8 @@ pub fn summarize_cpu_profile(profile: &Value) -> String {
             };
             let label = match frame["url"].as_str() {
                 Some(url) if !url.is_empty() => format!(
-                    "{name}  {url}:{}",
+                    "{name}  {}:{}",
+                    short_url(url),
                     frame["lineNumber"].as_i64().unwrap_or(0) + 1
                 ),
                 _ => name.to_owned(),
@@ -523,6 +545,12 @@ pub fn summarize_trace(trace: &[u8], frame: &str) -> anyhow::Result<String> {
         rows
     };
     let busy: f64 = by_category.values().sum();
+    if busy < 50.0 {
+        return Ok(format!(
+            "The page's main thread did no measurable work in the {} recorded.",
+            ms((last - first).max(0.0))
+        ));
+    }
     let blocking: f64 = long_tasks.iter().map(|d| d - LONG_TASK_MICROS).sum();
     let longest = long_tasks.iter().copied().fold(0.0, f64::max);
 
@@ -585,6 +613,32 @@ mod tests {
             .expect(&summary);
         assert!(hot < anon, "{summary}");
         assert!(summary.contains("88.9%"), "{summary}");
+    }
+
+    #[test]
+    fn long_urls_are_shortened() {
+        assert_eq!(short_url("https://a.test/app.js"), "https://a.test/app.js");
+        assert_eq!(
+            short_url("https://a.test/load.php?modules=a%2Cb"),
+            "https://a.test/load.php?…"
+        );
+        let long = format!("https://a.test/{}/app.js", "x".repeat(200));
+        let short = short_url(&long);
+        assert_eq!(short.chars().count(), 80);
+        assert!(
+            short.starts_with('…') && short.ends_with("/app.js"),
+            "{short}"
+        );
+    }
+
+    #[test]
+    fn idle_trace_is_reported() {
+        let trace = json!([
+            {"name": "thread_name", "ph": "M", "pid": 10, "tid": 1, "args": {"name": "CrRendererMain"}},
+            {"name": "RunTask", "ph": "X", "pid": 10, "tid": 1, "ts": 0, "dur": 20},
+        ]);
+        let summary = summarize_trace(trace.to_string().as_bytes(), "nope").unwrap();
+        assert!(summary.contains("no measurable work"), "{summary}");
     }
 
     #[test]

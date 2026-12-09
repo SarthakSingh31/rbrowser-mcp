@@ -128,10 +128,34 @@ fn arguments(run: &Run) -> Vec<OsString> {
 
 /// Run Lighthouse and return a summary of the report it wrote.
 pub async fn run(run: Run<'_>) -> anyhow::Result<String> {
+    let mut report = run_once(&run).await?;
+    // Lighthouse occasionally can't read its own trace ("Unable to determine tid for renderer
+    // process") when the tab it opens lands in a renderer that an earlier trace touched. The
+    // next run gets a fresh renderer, so one retry clears it.
+    if is_unscored(&report) && report["runtimeError"]["message"].is_null() {
+        tracing::info!("Lighthouse audits failed to run, retrying once");
+        report = run_once(&run).await?;
+    }
+
+    let summary = format!(
+        "{}\n\nFull report: {}\nRaw data: {}",
+        summarize(&report),
+        with_suffix(run.base, ".report.html").display(),
+        with_suffix(run.base, ".report.json").display()
+    );
+    // A run that could not measure the page is a failure, even though a report was written.
+    if is_failed(&report) {
+        bail!("{summary}");
+    }
+    Ok(summary)
+}
+
+/// Run Lighthouse and return the JSON report it wrote.
+async fn run_once(run: &Run<'_>) -> anyhow::Result<Value> {
     let (program, prefix) = launcher(run.executable)?;
     let child = tokio::process::Command::new(&program)
         .args(prefix)
-        .args(arguments(&run))
+        .args(arguments(run))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -151,7 +175,6 @@ pub async fn run(run: Run<'_>) -> anyhow::Result<String> {
         .context("Failed to wait for Lighthouse")?;
 
     let json_path = with_suffix(run.base, ".report.json");
-    let html_path = with_suffix(run.base, ".report.html");
     let report = std::fs::read(&json_path).ok();
     let Some(report) = report else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -162,20 +185,24 @@ pub async fn run(run: Run<'_>) -> anyhow::Result<String> {
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         );
     };
-    let report: Value = serde_json::from_slice(&report).context("Lighthouse wrote invalid JSON")?;
-
-    Ok(format!(
-        "{}\n\nFull report: {}\nRaw data: {}",
-        summarize(&report),
-        html_path.display(),
-        json_path.display()
-    ))
+    serde_json::from_slice(&report).context("Lighthouse wrote invalid JSON")
 }
 
 fn with_suffix(base: &Path, suffix: &str) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Whether Lighthouse failed to audit the page or to score a category.
+fn is_failed(report: &Value) -> bool {
+    !report["runtimeError"]["message"].is_null() || is_unscored(report)
+}
+
+fn is_unscored(report: &Value) -> bool {
+    report["categories"]
+        .as_object()
+        .is_some_and(|c| c.values().any(|category| category["score"].is_null()))
 }
 
 /// Scores, lab metrics and the worst audits of a Lighthouse JSON report.
@@ -220,6 +247,24 @@ pub fn summarize(report: &Value) -> String {
     }
 
     let audits = &report["audits"];
+
+    // Audits that crashed are why a category has no score; say so instead of a bare "n/a".
+    let mut errors: Vec<&str> = audits
+        .as_object()
+        .unwrap_or(&empty)
+        .values()
+        .filter_map(|audit| audit["errorMessage"].as_str())
+        .filter(|message| !message.starts_with("Required "))
+        .collect();
+    let errored = errors.len();
+    errors.sort_unstable();
+    errors.dedup();
+    if errored > 0 {
+        out.push_str(&format!("\n\n{errored} audits failed to run:"));
+        for error in errors.iter().take(3) {
+            out.push_str(&format!("\n- {error}"));
+        }
+    }
     let metrics: Vec<_> = METRICS
         .iter()
         .filter_map(|id| {
@@ -329,8 +374,28 @@ mod tests {
     }
 
     #[test]
+    fn unscored_categories_fail_with_the_audit_errors() {
+        let report = json!({
+            "categories": {"performance": {"title": "Performance", "score": null}},
+            "audits": {
+                "a": {"title": "A", "score": null, "scoreDisplayMode": "error", "errorMessage": "Unable to determine tid"},
+                "b": {"title": "B", "score": null, "scoreDisplayMode": "error", "errorMessage": "Unable to determine tid"},
+            },
+        });
+        assert!(is_failed(&report));
+        let summary = summarize(&report);
+        assert!(summary.contains("- Performance: n/a"), "{summary}");
+        assert!(
+            summary.contains("2 audits failed to run:\n- Unable to determine tid"),
+            "{summary}"
+        );
+        assert!(!is_failed(&json!({"categories": {"seo": {"score": 0.5}}})));
+    }
+
+    #[test]
     fn summary_surfaces_runtime_errors() {
         let report = json!({"runtimeError": {"message": "Unable to load the page"}});
+        assert!(is_failed(&report));
         assert!(summarize(&report).contains("could not audit the page: Unable to load the page"));
     }
 }

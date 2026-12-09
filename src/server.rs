@@ -196,6 +196,21 @@ impl BrowserMcp {
         self.registry().count(mode) == 0 && self.leases(mode).load(Ordering::SeqCst) == 0
     }
 
+    /// A page in the `mode` browser that is recording a trace, if any. Chrome records one trace
+    /// per browser at a time, and Lighthouse needs it too.
+    fn tracing_page(&self, mode: Mode) -> Option<u64> {
+        let registry = self.registry();
+        registry.pages.iter().find_map(|(id, handle)| {
+            let slot = handle.slot.try_lock().ok()?;
+            let tracing = slot.mode == mode
+                && slot
+                    .recording
+                    .as_ref()
+                    .is_some_and(Recording::includes_trace);
+            tracing.then_some(*id)
+        })
+    }
+
     /// Path without extension for a new report called `name`, in the output directory.
     fn report_base(&self, name: &str) -> Result<PathBuf, Error> {
         let dir = std::path::absolute(&self.inner.config.output_dir)?;
@@ -676,6 +691,14 @@ impl BrowserMcp {
         } else {
             args.categories
         };
+        if let Some(id) = self.tracing_page(mode) {
+            return Err(anyhow::anyhow!(
+                "Page {} is recording a trace, and Chrome can only record one at a time. Call \
+                 stop_profile on it before running Lighthouse.",
+                page_label(id)
+            )
+            .into());
+        }
         let base = self.report_base("lighthouse")?;
 
         let (port, lease) = {
@@ -723,6 +746,13 @@ impl BrowserMcp {
             return Err(anyhow::anyhow!(
                 "Page {} is already recording. Call stop_profile first.",
                 page_label(num)
+            )
+            .into());
+        }
+        if args.kind != profile::Kind::Cpu && self.leases(slot.mode).load(Ordering::SeqCst) > 0 {
+            return Err(anyhow::anyhow!(
+                "Lighthouse is running in this browser, and Chrome can only record one trace at a \
+                 time. Wait for it to finish, or record a cpu profile instead."
             )
             .into());
         }
