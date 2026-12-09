@@ -3,9 +3,9 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use chromiumoxide::{
@@ -26,22 +26,31 @@ use tokio::sync::Mutex;
 use crate::{
     browser::{BrowserInstance, Mode},
     error::Error,
+    lighthouse::{self, Category, FormFactor},
+    profile::{self, Recording},
 };
 
 /// Upper bound for any single page operation, so one stuck CDP call can't wedge a page forever.
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Stopping a recording also downloads and parses the trace, which can be large.
+const STOP_PROFILE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub default_mode: Mode,
     pub max_pages: usize,
     pub chrome_path: Option<PathBuf>,
+    /// Where Lighthouse reports and profiles are written.
+    pub output_dir: PathBuf,
+    pub lighthouse_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 struct PageSlot {
     page: Page,
     mode: Mode,
+    /// The profile being recorded on this page, if any.
+    recording: Option<Recording>,
 }
 
 /// A page the agent knows by id. The underlying CDP page is swapped out when it moves between
@@ -71,6 +80,21 @@ struct Inner {
     visible: Mutex<Option<BrowserInstance>>,
     registry: StdMutex<Registry>,
     next_id: AtomicU64,
+    /// Lighthouse runs in progress per browser (headless, visible). They use the browser without
+    /// owning a page, so they have to keep it from being released as idle.
+    leases: [AtomicUsize; 2],
+}
+
+/// Keeps the `mode` browser alive while held.
+struct Lease {
+    mcp: BrowserMcp,
+    mode: Mode,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.mcp.leases(self.mode).fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +114,14 @@ fn parse_page_id(id: &str) -> Result<u64, Error> {
 }
 
 async fn timed<T>(fut: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    tokio::time::timeout(OP_TIMEOUT, fut)
+    timed_for(OP_TIMEOUT, fut).await
+}
+
+async fn timed_for<T>(
+    limit: Duration,
+    fut: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::time::timeout(limit, fut)
         .await
         .map_err(|_| Error::Timeout)?
 }
@@ -148,8 +179,31 @@ impl BrowserMcp {
                 visible: Mutex::new(None),
                 registry: StdMutex::new(Registry::default()),
                 next_id: AtomicU64::new(1),
+                leases: Default::default(),
             }),
         }
+    }
+
+    fn leases(&self, mode: Mode) -> &AtomicUsize {
+        &self.inner.leases[match mode {
+            Mode::Headless => 0,
+            Mode::Visible => 1,
+        }]
+    }
+
+    /// Whether nothing is using the `mode` browser. Check with its slot locked.
+    fn is_idle(&self, mode: Mode) -> bool {
+        self.registry().count(mode) == 0 && self.leases(mode).load(Ordering::SeqCst) == 0
+    }
+
+    /// Path without extension for a new report called `name`, in the output directory.
+    fn report_base(&self, name: &str) -> Result<PathBuf, Error> {
+        let dir = std::path::absolute(&self.inner.config.output_dir)?;
+        std::fs::create_dir_all(&dir)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        Ok(dir.join(format!("{name}-{timestamp}")))
     }
 
     fn browser_slot(&self, mode: Mode) -> &Mutex<Option<BrowserInstance>> {
@@ -226,7 +280,7 @@ impl BrowserMcp {
     /// Shut down the browser for `mode` once it has no pages left.
     async fn release_if_idle(&self, mode: Mode) {
         let mut slot = self.browser_slot(mode).lock().await;
-        if self.registry().count(mode) == 0
+        if self.is_idle(mode)
             && let Some(instance) = slot.take()
         {
             tracing::info!("No {mode} pages left, closing the {mode} browser");
@@ -242,7 +296,7 @@ impl BrowserMcp {
         let page = match browser.open_window(url).await {
             Ok(page) => page,
             Err(e) => {
-                if self.registry().count(mode) == 0
+                if self.is_idle(mode)
                     && let Some(instance) = slot.take()
                 {
                     instance.shutdown().await;
@@ -254,7 +308,11 @@ impl BrowserMcp {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let target = page.target_id().inner().clone();
         let handle = Arc::new(PageHandle {
-            slot: Mutex::new(PageSlot { page, mode }),
+            slot: Mutex::new(PageSlot {
+                page,
+                mode,
+                recording: None,
+            }),
         });
         let mut registry = self.registry();
         registry.targets.insert(target, (id, mode));
@@ -299,6 +357,13 @@ impl BrowserMcp {
         let mut slot = handle.slot.lock().await;
         if slot.mode == to {
             return Ok(format!("Page {} is already {to}.", page_label(num)));
+        }
+        if slot.recording.is_some() {
+            return Err(anyhow::anyhow!(
+                "Page {} is recording a profile, which would be lost. Call stop_profile first.",
+                page_label(num)
+            )
+            .into());
         }
         let from = slot.mode;
 
@@ -387,6 +452,31 @@ struct EvaluateToolArgs {
     page_id: String,
     /// The expression to evaluate. Promises are awaited.
     script: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct LighthouseParams {
+    /// The url to audit. Give either this or page_id.
+    url: Option<String>,
+    /// Audit the current url of this page, with its cookies. Give either this or url.
+    page_id: Option<String>,
+    /// Device to emulate. Defaults to mobile, like Lighthouse itself.
+    #[serde(default)]
+    form_factor: FormFactor,
+    /// Categories to audit. Defaults to performance only.
+    #[serde(default)]
+    categories: Vec<Category>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct StartProfileParams {
+    /// The id of the page, as returned by open_page (e.g. "p1")
+    page_id: String,
+    /// What to record
+    kind: profile::Kind,
+    /// Reload the page once recording has started, to profile the page load
+    #[serde(default)]
+    reload: bool,
 }
 
 #[rmcp::tool_router]
@@ -555,6 +645,135 @@ impl BrowserMcp {
     async fn hide_page(&self, Parameters(args): Parameters<PageParams>) -> Result<String, Error> {
         timed(self.move_page(&args.page_id, Mode::Headless)).await
     }
+
+    #[rmcp::tool(
+        description = "Run a Lighthouse audit and return its scores, lab metrics (FCP, LCP, TBT, \
+                       CLS, Speed Index) and the audits that need work. The full HTML and JSON \
+                       reports are saved to disk and their paths returned. Lighthouse loads the \
+                       url itself in a new tab of this server's browser, so cookies and logins \
+                       carry over but the state of an open page does not. Takes up to a few \
+                       minutes. Scores vary between runs: compare medians of several runs when \
+                       benchmarking."
+    )]
+    async fn lighthouse(
+        &self,
+        Parameters(args): Parameters<LighthouseParams>,
+    ) -> Result<String, Error> {
+        let (url, mode) = match (&args.url, &args.page_id) {
+            (Some(url), None) => (url.clone(), self.inner.config.default_mode),
+            (None, Some(id)) => {
+                let (_, handle) = self.page(id)?;
+                let slot = handle.slot.lock().await;
+                let url = timed(async { Ok(slot.page.url().await?) })
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                (url, slot.mode)
+            }
+            _ => return Err(anyhow::anyhow!("Give exactly one of url and page_id.").into()),
+        };
+        let categories = if args.categories.is_empty() {
+            vec![Category::Performance]
+        } else {
+            args.categories
+        };
+        let base = self.report_base("lighthouse")?;
+
+        let (port, lease) = {
+            let mut slot = self.browser_slot(mode).lock().await;
+            let port =
+                timed(async { self.ensure_browser(&mut slot, mode).await?.debug_port() }).await?;
+            self.leases(mode).fetch_add(1, Ordering::SeqCst);
+            let lease = Lease {
+                mcp: self.clone(),
+                mode,
+            };
+            (port, lease)
+        };
+
+        let result = lighthouse::run(lighthouse::Run {
+            url: &url,
+            port,
+            form_factor: args.form_factor,
+            categories: &categories,
+            base: &base,
+            executable: self.inner.config.lighthouse_path.as_deref(),
+        })
+        .await;
+
+        drop(lease);
+        self.release_if_idle(mode).await;
+        Ok(result?)
+    }
+
+    #[rmcp::tool(
+        description = "Start recording a profile on a page: a JS CPU profile (which functions use \
+                       CPU time), a Performance trace (scripting, layout, paint, long tasks), or \
+                       both. Set reload to profile the page load; otherwise interact with the \
+                       page (e.g. with evaluate) after this returns. Call stop_profile to finish \
+                       and get the results. One recording per page, and one trace per browser, at \
+                       a time."
+    )]
+    async fn start_profile(
+        &self,
+        Parameters(args): Parameters<StartProfileParams>,
+    ) -> Result<String, Error> {
+        let (num, handle) = self.page(&args.page_id)?;
+        let mut slot = handle.slot.lock().await;
+        if slot.recording.is_some() {
+            return Err(anyhow::anyhow!(
+                "Page {} is already recording. Call stop_profile first.",
+                page_label(num)
+            )
+            .into());
+        }
+        slot.recording = Some(timed(profile::start(&slot.page, args.kind)).await?);
+
+        let reloaded = if args.reload {
+            match timed(profile::reload(&slot.page)).await {
+                Ok(()) => " and reloaded the page",
+                Err(e) => {
+                    return Ok(format!(
+                        "Recording on page {}, but reloading it failed: {e}\nCall stop_profile to \
+                         finish.",
+                        page_label(num)
+                    ));
+                }
+            }
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Recording on page {}{reloaded}. Call stop_profile to finish and get the results.",
+            page_label(num)
+        ))
+    }
+
+    #[rmcp::tool(
+        description = "Stop the recording started with start_profile. Saves the .cpuprofile \
+                       and/or trace .json (both load in Chrome DevTools) and returns their paths \
+                       with a summary: top functions by self time for a CPU profile; main-thread \
+                       time by category, costliest event types and long tasks for a trace."
+    )]
+    async fn stop_profile(
+        &self,
+        Parameters(args): Parameters<PageParams>,
+    ) -> Result<String, Error> {
+        let (num, handle) = self.page(&args.page_id)?;
+        let mut slot = handle.slot.lock().await;
+        let Some(recording) = slot.recording.take() else {
+            return Err(anyhow::anyhow!(
+                "Page {} is not recording. Call start_profile first.",
+                page_label(num)
+            )
+            .into());
+        };
+        let base = self.report_base(&page_label(num))?;
+        timed_for(
+            STOP_PROFILE_TIMEOUT,
+            profile::stop(&slot.page, recording, &base),
+        )
+        .await
+    }
 }
 
 #[rmcp::tool_handler(
@@ -563,6 +782,9 @@ impl BrowserMcp {
                     page id (e.g. \"p1\") that the other tools take. Every open_page creates \
                     another window, so close pages with close_page once you no longer need them. \
                     Pages are headless by default; call show_page when the user needs to see or \
-                    interact with a page, and hide_page when they're done."
+                    interact with a page, and hide_page when they're done. To benchmark a site, \
+                    lighthouse audits a url, and start_profile / stop_profile record a CPU \
+                    profile or Performance trace of a page; each returns a summary and saves the \
+                    full report to disk."
 )]
 impl rmcp::ServerHandler for BrowserMcp {}
